@@ -21,8 +21,12 @@
 #include <cerrno>
 #include <climits>
 #include <limits>
+#include <optional>
 #include <chrono>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cstdint>
 // Fontconfig is loaded via dlopen so the plugin works without it installed.
 // Only the font-by-name lookup (LoadPlatformFont) needs it; embedded fonts work regardless.
 
@@ -830,6 +834,14 @@ static GTK3* LoadGTK3()
   if (auto setAllowedBackends = reinterpret_cast<void (*)(const char*)>(dlsym(gtk.handle, "gdk_set_allowed_backends")))
     setAllowedBackends("x11");
 
+  // gtk_init_check() replaces the process's GDK event handler with GTK's, which ignores
+  // windows that aren't GTK's. A SWELL host (REAPER) has its own handler, and would stop
+  // receiving mouse and keyboard events. Ask it to load GTK itself first: it then keeps
+  // its handler and passes events on to GTK, and gtk_init_check() below does nothing.
+  if (auto getSwellFunc = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "SWELLAPI_GetFunc")))
+    if (auto extendedAPI = reinterpret_cast<void* (*)(const char*, void*)>(getSwellFunc("SWELL_ExtendedAPI")))
+      extendedAPI("LOAD_GTK", nullptr);
+
   if (!gtk.init_check(nullptr, nullptr))
   {
     dlclose(gtk.handle);
@@ -869,6 +881,170 @@ static GTK3* LoadGTK3()
   }
   return &gtk;
 }
+
+/** While in scope, windows of the host that share GDK with us (SWELL's, i.e. REAPER's) get no key presses,
+ * mouse input or close requests. Our dialogs and menus run nested event loops: the host must not act on input
+ * there, e.g. delete the plug-in whose code is waiting for the dialog. Everything else, such as redrawing,
+ * reaches the host. For a menu, a press on a host window closes the menu. */
+class GtkHostInputBlock
+{
+public:
+  enum class EFor { Dialog, Menu, Wait };
+
+  GtkHostInputBlock(GTK3* pGTK, EFor what)
+  : mIsMenu(what == EFor::Menu)
+  , mMainQuit(pGTK->main_quit)
+  {
+    mAddFilter = (FilterFunc)dlsym(pGTK->handle, "gdk_window_add_filter");
+    mRemoveFilter = (FilterFunc)dlsym(pGTK->handle, "gdk_window_remove_filter");
+    mGetDisplay = pGTK->gdk_display_get_default;
+    mLookup = (LookupFunc)dlsym(pGTK->handle, "gdk_x11_window_lookup_for_display");
+    mGetUserData = (GetUserDataFunc)dlsym(pGTK->handle, "gdk_window_get_user_data");
+    mActive = mAddFilter && mRemoveFilter && mGetDisplay && mLookup && mGetUserData;
+    if (mActive)
+      mAddFilter(nullptr, Filter, this);
+    // GDK handles close requests before our filter, but a disabled SWELL window ignores them
+    if (what == EFor::Dialog)
+      DisableHostWindows();
+  }
+  ~GtkHostInputBlock() { End(); }
+  GtkHostInputBlock(const GtkHostInputBlock&) = delete;
+  GtkHostInputBlock& operator=(const GtkHostInputBlock&) = delete;
+
+  // Call this before destroying a dialog, so that the window manager can give a host window the focus back
+  void EnableHostWindows()
+  {
+    if (!mDisabled.empty()) // look the windows up again, in case the host has closed some
+      mEnumWindows(+[](void* wnd, intptr_t data) -> signed char {
+        auto* pThis = reinterpret_cast<GtkHostInputBlock*>(data);
+        if (std::find(pThis->mDisabled.begin(), pThis->mDisabled.end(), wnd) != pThis->mDisabled.end())
+          pThis->mEnableWindow(wnd, 1);
+        return 1;
+      }, reinterpret_cast<intptr_t>(this));
+    mDisabled.clear();
+  }
+
+  void End()
+  {
+    EnableHostWindows();
+    if (mActive)
+      mRemoveFilter(nullptr, Filter, this);
+    mActive = false;
+  }
+
+private:
+  using EventFunc = int (*)(void*, void*, void*);
+  using EnumWindowsFunc = signed char (*)(signed char (*)(void*, intptr_t), intptr_t); // SWELL's BOOL is a signed char
+  using EnableWindowFunc = void (*)(void*, int);
+  using IsWindowEnabledFunc = bool (*)(void*);
+  using FilterFunc = void (*)(void*, EventFunc, void*);
+  using LookupFunc = void* (*)(void*, unsigned long);
+  using GetUserDataFunc = void (*)(void*, void**);
+
+  // HWNDs are plain pointers here, as this file is built without SWELL in plug-ins
+  void DisableHostWindows()
+  {
+    auto getFunc = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "SWELLAPI_GetFunc"));
+    if (!getFunc)
+      return;
+    mEnumWindows = reinterpret_cast<EnumWindowsFunc>(getFunc("EnumWindows"));
+    mEnableWindow = reinterpret_cast<EnableWindowFunc>(getFunc("EnableWindow"));
+    mIsWindowEnabled = reinterpret_cast<IsWindowEnabledFunc>(getFunc("IsWindowEnabled"));
+    if (!mEnumWindows || !mEnableWindow || !mIsWindowEnabled)
+      return;
+    mEnumWindows(+[](void* wnd, intptr_t data) -> signed char {
+      auto* pThis = reinterpret_cast<GtkHostInputBlock*>(data);
+      if (pThis->mIsWindowEnabled(wnd))
+        pThis->mDisabled.push_back(wnd);
+      return 1;
+    }, reinterpret_cast<intptr_t>(this));
+    for (void* wnd : mDisabled)
+      mEnableWindow(wnd, 0);
+  }
+
+  // The start of XInput2's XIDeviceEvent, declared here to do without libXi's headers
+  struct DeviceEvent
+  {
+    int type;
+    unsigned long serial;
+    int sendEvent;
+    Display* display;
+    int extension, evtype;
+    Time time;
+    int deviceid, sourceid, detail;
+    Window root, event, child;
+  };
+
+  // Releases aren't blocked, so that the host doesn't take a key or button for held down.
+  static int Filter(void* pXEvent, void*, void* pData)
+  {
+    static constexpr int kContinue = 0, kRemove = 2; // GdkFilterReturn
+    auto* pThis = static_cast<GtkHostInputBlock*>(pData);
+    const XEvent& ev = *static_cast<const XEvent*>(pXEvent);
+    Window wnd = ev.xany.window;
+    bool press = false;
+
+    switch (ev.type)
+    {
+    case ButtonPress:
+      press = true;
+      break;
+    case KeyPress:
+    case MotionNotify:
+      break;
+    case GenericEvent: {
+      if (!ev.xcookie.data)
+        return kContinue;
+      switch (ev.xcookie.evtype)
+      {
+      case 4:  // XI_ButtonPress
+      case 18: // XI_TouchBegin
+        press = true;
+        break;
+      case 2:  // XI_KeyPress
+      case 6:  // XI_Motion
+      case 19: // XI_TouchUpdate
+        break;
+      default:
+        return kContinue;
+      }
+      wnd = static_cast<const DeviceEvent*>(ev.xcookie.data)->event;
+      break;
+    }
+    default:
+      return kContinue;
+    }
+
+    // GTK's windows have their widget as user data, a SWELL window has none
+    void* pWindow = pThis->mLookup(pThis->mGetDisplay(), wnd);
+    void* pWidget = nullptr;
+    if (pWindow)
+      pThis->mGetUserData(pWindow, &pWidget);
+    if (!pWindow || pWidget)
+      return kContinue;
+
+    if (press && pThis->mIsMenu && !pThis->mDismissed)
+    {
+      pThis->mDismissed = true;
+      pThis->mMainQuit();
+    }
+    return kRemove;
+  }
+
+  bool mActive = false;
+  bool mIsMenu;
+  bool mDismissed = false;
+  void (*mMainQuit)();
+  FilterFunc mAddFilter = nullptr;
+  FilterFunc mRemoveFilter = nullptr;
+  GTK3::fn_gdk_display_get_default mGetDisplay = nullptr;
+  LookupFunc mLookup = nullptr;
+  GetUserDataFunc mGetUserData = nullptr;
+  EnumWindowsFunc mEnumWindows = nullptr;
+  EnableWindowFunc mEnableWindow = nullptr;
+  IsWindowEnabledFunc mIsWindowEnabled = nullptr;
+  std::vector<void*> mDisabled;
+};
 
 static void GtkDrainEvents(GTK3* pGTK)
 {
@@ -1833,11 +2009,14 @@ EMsgBoxResult IGraphicsLinux::ShowMessageBox(const char* str, const char* title,
   }
   if (title && pGTK->window_set_title)
     pGTK->window_set_title(dialog, title);
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Dialog);
   GtkPresentDialog(pGTK, dialog);
 
   int resp = pGTK->dialog_run(dialog);
+  block.EnableHostWindows();
   pGTK->widget_destroy(dialog);
   GtkDrainEvents(pGTK);
+  block.End();
 
   EMsgBoxResult result = kCANCEL;
   switch (resp)
@@ -1924,6 +2103,7 @@ void IGraphicsLinux::PromptForFile(WDL_String& fileName, WDL_String& path, EFile
   // For save dialogs, suggest filename
   if (isSave && fileName.GetLength() && pGTK->file_chooser_set_current_name)
     pGTK->file_chooser_set_current_name(dialog, fileName.Get());
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Dialog);
   GtkPresentDialog(pGTK, dialog);
 
   if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
@@ -1941,8 +2121,10 @@ void IGraphicsLinux::PromptForFile(WDL_String& fileName, WDL_String& path, EFile
       fprintf(stderr, "File dialog accepted without a selected file\n");
   }
 
+  block.EnableHostWindows();
   pGTK->widget_destroy(dialog);
   GtkDrainEvents(pGTK);
+  block.End();
 
   complete();
 }
@@ -1974,6 +2156,7 @@ void IGraphicsLinux::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHa
 
   if (dir.GetLength() && pGTK->file_chooser_set_current_folder)
     pGTK->file_chooser_set_current_folder(dialog, dir.Get());
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Dialog);
   GtkPresentDialog(pGTK, dialog);
 
   if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
@@ -1990,8 +2173,10 @@ void IGraphicsLinux::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHa
       fprintf(stderr, "Directory dialog accepted without a selected directory\n");
   }
 
+  block.EnableHostWindows();
   pGTK->widget_destroy(dialog);
   GtkDrainEvents(pGTK);
+  block.End();
 
   complete();
 }
@@ -2009,6 +2194,7 @@ bool IGraphicsLinux::CreatePlatformColorPicker(IColor& color, const char* str, I
     GdkRGBA rgba = {color.R / 255.0, color.G / 255.0, color.B / 255.0, color.A / 255.0};
     pGTK->color_chooser_set_rgba(dialog, &rgba);
   }
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Dialog);
   GtkPresentDialog(pGTK, dialog);
 
   const bool accepted = (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK);
@@ -2025,8 +2211,10 @@ bool IGraphicsLinux::CreatePlatformColorPicker(IColor& color, const char* str, I
       func(color);
   }
 
+  block.EnableHostWindows();
   pGTK->widget_destroy(dialog);
   GtkDrainEvents(pGTK);
+  block.End();
   return accepted;
 }
 
@@ -2052,6 +2240,10 @@ bool IGraphicsLinux::GetTextFromClipboard(WDL_String& str)
   // Ask the clipboard owner to convert to UTF-8 and store in our scratch property
   XConvertSelection(mDisplay, mClipboardAtom, mUTF8StringAtom, mSelDataAtom, mPlugWnd, 0L /* CurrentTime */);
   XFlush(mDisplay);
+
+  std::optional<GtkHostInputBlock> block;
+  if (pGTK)
+    block.emplace(pGTK, GtkHostInputBlock::EFor::Wait);
 
   // Keep the event consumer locked out until we have read SelectionNotify.
   for (int i = 0; i < 50; ++i)
@@ -2323,6 +2515,7 @@ IPopupMenu* IGraphicsLinux::CreatePlatformPopupMenu(IPopupMenu& menu, const IREC
   // Run a nested GTK main loop — blocks until the menu closes. If GTK did not
   // show the menu (e.g. its pointer grab failed) "deactivate" never fires, and
   // the loop would block the application forever, so skip it.
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Menu);
   if (!pGTK->widget_get_mapped || pGTK->widget_get_mapped(gtkMenu))
     pGTK->main();
   else
@@ -2331,6 +2524,7 @@ IPopupMenu* IGraphicsLinux::CreatePlatformPopupMenu(IPopupMenu& menu, const IREC
   // GTK owns the menu widget tree; destroy it.
   pGTK->widget_destroy(gtkMenu);
   GtkDrainEvents(pGTK);
+  block.End();
 
   if (state.pMenu && state.chosenIdx >= 0)
   {
@@ -2402,6 +2596,7 @@ void IGraphicsLinux::CreatePlatformTextEntry(int paramIdx, const IText& text, co
 
   if (pGTK->widget_show_all)
     pGTK->widget_show_all(dialog);
+  GtkHostInputBlock block(pGTK, GtkHostInputBlock::EFor::Dialog);
   GtkPresentDialog(pGTK, dialog);
 
   int response = pGTK->dialog_run(dialog);
@@ -2416,8 +2611,10 @@ void IGraphicsLinux::CreatePlatformTextEntry(int paramIdx, const IText& text, co
     ClearInTextEntryControl();
   }
 
+  block.EnableHostWindows();
   pGTK->widget_destroy(dialog);
   GtkDrainEvents(pGTK);
+  block.End();
 }
 
 PlatformFontPtr IGraphicsLinux::LoadPlatformFont(const char* fontID, const char* fileNameOrResID)
